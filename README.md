@@ -76,6 +76,7 @@ All settings, and which of them only control memory use, are listed in
 | `hcapo` | HCAPO | required |
 | `lhca` | LHCA | required; optional `ADAPTER` |
 | `gigpo_lhca` | GiGPO+LHCA | required; optional `ADAPTER` |
+| `lhca_bidi` | LHCA-BIDI (appendix) | required; optional bidi `ADAPTER` |
 
 The paper's future statistic o_T is `o_final` on ALFWorld and Sokoban and `return_r` on
 BabyAI. τ_{>t} is `full_traj` everywhere. A warm adapter must be trained with the same
@@ -141,8 +142,22 @@ ADAPTER=... bash scripts/train.sh alfworld 1.5b lhca o_final \
 
 ### LHCA-BIDI
 
-The bidirectional variant from the appendix (future appended after the action, with a
-block attention mask) is on the branch [`lhca-bidi`](../../tree/lhca-bidi).
+The bidirectional variant from the appendix places the future after the action:
+[prompt_t | response_t | future]. A block attention mask
+(`warmup/inputs_bidi.py:build_block_mask`) lets the state and action attend causally
+within the trajectory and to every future token. The future attends only to itself, so no
+information about a_t reaches its own next-token targets. The adapter runs with
+`flex_attention`, and `actor_rollout_ref.model.lhca_bidi=True` selects this layout.
+
+```sh
+bash scripts/warmup.sh alfworld 1.5b o_final bidi
+ADAPTER=runs/warmup/adapters/alfworld_1.5b_o_final_bidi/<run>/final \
+    bash scripts/train.sh alfworld 1.5b lhca_bidi o_final
+```
+
+The temperatures and other hyperparameters are the same as for LHCA.
+`python tests/test_bidi_mask.py` checks the mask on CPU, including that no response token
+can reach its own label through any number of layers.
 
 ## Ensuring reproducibility
 
@@ -177,6 +192,7 @@ Additional settings to remove the remaining nondeterminism,
 | `verl/trainer/config/ppo_trainer.yaml` | all `lhca_*`, `hcapo_*` and `istar_*` options with defaults |
 | `warmup/inputs.py` | hindsight input sequences, shared by online training and offline warmup |
 | `warmup/traj_gen/`, `warmup/adapter/` | base-model rollouts and offline adapter training |
+| `warmup/inputs_bidi.py`, `warmup/adapter_bidi/` | LHCA-BIDI sequences, block mask and offline adapter training |
 | `agent_system/` | environments (ALFWorld, Sokoban, BabyAI) and the multi-turn rollout loop |
 | `analysis/` | ρ vs 1/π check, ρ by ALFWorld action type, probability of improvement |
 | `benchmark/` | credit-pass step-time benchmark, including the faster credit-pass implementation |

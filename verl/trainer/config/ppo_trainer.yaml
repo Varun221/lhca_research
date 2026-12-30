@@ -46,6 +46,7 @@ actor_rollout_ref:
     lhca_enable: False
     lhca_remove_grpo_macro: False  # ablation: drop the GRPO advantage term, keep only the hindsight (micro) term
     lhca_input_type: o_final    # return_r | o_final | full_traj
+    lhca_bidi: False            # LHCA-BIDI layout: [prompt_t | response_t | future] under a block mask
     lhca_rho_source: loghpi     # loghpi: rho from h/pi | logh: rho from h
     lhca_rho_shufflecredit: False  # permute rho across the scored steps of each trajectory
     lhca_adapter_path: null     # optional warm-start adapter dir; if null, adapter default-inits

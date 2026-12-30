@@ -140,6 +140,8 @@ class ActorRolloutRefWorker(Worker):
         self._istar_enable = self.config.model.get('istar_enable', False)
         if self._lhca_enable:
             self._lhca_input_type = self.config.model.get('lhca_input_type', 'o_final')
+            # LHCA-BIDI layout: [prompt_t | response_t | future] under a block attention mask.
+            self._lhca_bidi = self.config.model.get('lhca_bidi', False)
             from warmup.inputs import INPUT_TYPES
             assert self._lhca_input_type in INPUT_TYPES, \
                 f"lhca_input_type must be one of {INPUT_TYPES}, got {self._lhca_input_type!r}"
@@ -531,7 +533,8 @@ class ActorRolloutRefWorker(Worker):
         """Build the separate FSDP-wrapped LoRA credit adapter (pi_phi / log h producer).
 
         Actor LoRA is suppressed (see __init__), so the adapter is the only LoRA module.
-        Causal layout with flash_attention_2. The adapter is always refreshed online, so an
+        Causal layout with flash_attention_2, or with lhca_bidi the bidi layout with
+        flex_attention and a per-sample block mask. The adapter is always refreshed online, so an
         AdamW optimizer is created here. Optional warm-start from lhca_adapter_path, which must
         hold exactly the LoRA tensors this adapter has (same rank and target modules).
         """
@@ -542,7 +545,7 @@ class ActorRolloutRefWorker(Worker):
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
         mcfg = self.config.model
-        attn_impl = "flash_attention_2"
+        attn_impl = "flex_attention" if self._lhca_bidi else "flash_attention_2"
 
         lhca_config = AutoConfig.from_pretrained(
             local_path, trust_remote_code=mcfg.get("trust_remote_code", False),
@@ -601,7 +604,8 @@ class ActorRolloutRefWorker(Worker):
         def _trunk_call(input_ids, attention_mask):
             return causal_lm.model(input_ids=input_ids, attention_mask=attention_mask)[0]
 
-        trunk = torch.compile(_trunk_call, dynamic=True)
+        # The bidi trunk runs uncompiled: flex_attention compiles its own kernels.
+        trunk = _trunk_call if self._lhca_bidi else torch.compile(_trunk_call, dynamic=True)
 
         def _forward_for_ppo(self, input_ids=None, attention_mask=None, labels=None, temperature=1.0, **kw):
             hidden = trunk(input_ids, attention_mask)
@@ -647,7 +651,7 @@ class ActorRolloutRefWorker(Worker):
 
         # Warm up the compiled forward over powers of 2: the fused trunk (dynamic=True) needs a
         # couple of shapes to build its dynamic graph rather than recompiling on each new
-        # sequence length online.
+        # sequence length online; bidi's flex_attention compiles per static block-mask shape.
         max_length = mcfg.get('lhca_max_length', 4096)
         micro_batch = mcfg.get('lhca_micro_batch_size', 8)
         device = get_torch_device().current_device()
@@ -657,7 +661,12 @@ class ActorRolloutRefWorker(Worker):
             dummy_ids = torch.zeros(micro_batch, s, dtype=torch.long, device=device)
             dummy_labels = torch.full((micro_batch, s), -100, dtype=torch.long, device=device)
             dummy_labels[:, 10:20] = 0
-            attn = torch.ones(micro_batch, s, dtype=torch.long, device=device)
+            if self._lhca_bidi:
+                from warmup.inputs_bidi import build_block_mask
+                attn = build_block_mask(torch.full((micro_batch,), s // 2, dtype=torch.long, device=device),
+                                        torch.full((micro_batch,), s, dtype=torch.long, device=device), s)
+            else:
+                attn = torch.ones(micro_batch, s, dtype=torch.long, device=device)
             with torch.amp.autocast('cuda', dtype=torch.bfloat16):
                 per_token_nll = self._lhca_forward_loss(dummy_ids, attn, dummy_labels)
                 (per_token_nll.flatten()[0] * 0).backward()
@@ -922,6 +931,14 @@ class ActorRolloutRefWorker(Worker):
 
         return output
 
+    def _lhca_attention(self, batch_dict, seq_len, device):
+        """Attention input for one collated micro-batch: the 2D padding mask (causal) or the
+        bidi block mask built from the per-sample trajectory / sequence lengths."""
+        if self._lhca_bidi:
+            from warmup.inputs_bidi import build_block_mask
+            return build_block_mask(batch_dict["traj_lens"].to(device), batch_dict["seq_lens"].to(device), seq_len)
+        return batch_dict["attention_mask"].to(device)
+
     def infer_lhca_log_probs(self, samples, num_real_samples, micro_batch, device, collator):
         """No-grad scoring pass over the (padding-included) samples at the current adapter
         weights. Runs with a larger micro-batch than training (no activations retained) and
@@ -943,7 +960,7 @@ class ActorRolloutRefWorker(Worker):
                 batch_dict = collator(mb)
                 input_ids = batch_dict["input_ids"].to(device)
                 labels = batch_dict["labels"].to(device)
-                attn = batch_dict["attention_mask"].to(device)
+                attn = self._lhca_attention(batch_dict, input_ids.size(1), device)
                 with torch.amp.autocast('cuda', dtype=torch.bfloat16):
                     per_token_nll = self._lhca_forward_loss(input_ids, attn, labels)
                 shift_labels = labels[:, 1:].contiguous()
@@ -972,14 +989,18 @@ class ActorRolloutRefWorker(Worker):
         are produced in a separate no-grad pass at the post-training weights.
 
         Layout: [future | prompt_t | response_t], causal, flash_attention_2, ordinary 2D
-        attention_mask. Sequence/collator builders come from warmup.inputs.
+        attention_mask (builders from warmup.inputs); with lhca_bidi, [prompt_t | response_t |
+        future] under a per-sample block mask (builders from warmup.inputs_bidi).
         """
         assert self._is_actor and self._lhca_enable
         import torch.distributed as dist
         from torch.distributed import ReduceOp
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
-        from warmup.inputs import reconstruct_trajectories, tokenize_samples, LhcaCollator
+        if self._lhca_bidi:
+            from warmup.inputs_bidi import reconstruct_trajectories, tokenize_samples, LhcaCollator
+        else:
+            from warmup.inputs import reconstruct_trajectories, tokenize_samples, LhcaCollator
 
         mcfg = self.config.model
         param_offload = mcfg.get('lhca_param_offload', False)
@@ -1019,6 +1040,8 @@ class ActorRolloutRefWorker(Worker):
                     "loss_mask": torch.zeros(pad_len, dtype=torch.bool),
                     "weight": 1.0,
                 }
+                if self._lhca_bidi:
+                    dummy["traj_len"] = torch.tensor(pad_len // 2, dtype=torch.long)
                 samples.append(dummy)
 
         # Sync actor weights -> adapter base (LoRA deltas untouched).
@@ -1061,7 +1084,7 @@ class ActorRolloutRefWorker(Worker):
             input_ids = batch_dict["input_ids"].to(device)
             labels = batch_dict["labels"].to(device)
             weights = batch_dict["weights"].to(device)
-            attn = batch_dict["attention_mask"].to(device)
+            attn = self._lhca_attention(batch_dict, input_ids.size(1), device)
 
             if self.world_size > 1:
                 dist.barrier()

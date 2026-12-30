@@ -89,7 +89,7 @@ o_T is `o_final` on ALFWorld and Sokoban and `return_r` on BabyAI; τ_{>t} is `f
 | ALFWorld / Sokoban 7B | 2 | 4 | 4 | yes | 4 | yes |
 | BabyAI 7B | 2 | 2 | 8 | yes | 4 (τ_{>t}: 2) | yes |
 
-"LHCA" here covers `lhca` and `gigpo_lhca`. vLLM uses `gpu_memory_utilization=0.4`; the reference model is always offloaded. The iStar/PRIME
+"LHCA" here covers `lhca`, `gigpo_lhca` and `lhca_bidi`. vLLM uses `gpu_memory_utilization=0.4`; the reference model is always offloaded. The iStar/PRIME
 reward model uses micro-batch 4 (BabyAI: 2) and is offloaded.
 
 Fewer GPUs work as long as tasks × group size divides by the GPU count (for example 4 or 2 GPUs,

@@ -45,10 +45,10 @@ NUM_GPUS=${N_GPUS:-8}
 MASTER_PORT=${MASTER_PORT:-29500}
 if [ "$NUM_GPUS" -gt 1 ]; then
     echo "  GPUs: ${NUM_GPUS} (DDP, port=${MASTER_PORT})"
-    torchrun --nproc_per_node=${NUM_GPUS} --master_port=${MASTER_PORT} -m warmup.adapter.trainer "${CONFIG}" "logging.run_name=${RUN_NAME}" "${EXTRA_OVERRIDES[@]}" 2>&1 | tee "${OUTPUT_DIR}/full.log"
+    torchrun --nproc_per_node=${NUM_GPUS} --master_port=${MASTER_PORT} -m ${TRAINER_MODULE:-warmup.adapter.trainer} "${CONFIG}" "logging.run_name=${RUN_NAME}" "${EXTRA_OVERRIDES[@]}" 2>&1 | tee "${OUTPUT_DIR}/full.log"
 else
     echo "  GPUs: 1 (single)"
-    python -m warmup.adapter.trainer "${CONFIG}" "logging.run_name=${RUN_NAME}" "${EXTRA_OVERRIDES[@]}" 2>&1 | tee "${OUTPUT_DIR}/full.log"
+    python -m ${TRAINER_MODULE:-warmup.adapter.trainer} "${CONFIG}" "logging.run_name=${RUN_NAME}" "${EXTRA_OVERRIDES[@]}" 2>&1 | tee "${OUTPUT_DIR}/full.log"
 fi
 
 echo ""

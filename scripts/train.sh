@@ -5,12 +5,12 @@
 #
 #   ENV     alfworld | sokoban | babyai
 #   MODEL   1.5b | 3b | 7b            (babyai: 7b)
-#   METHOD  grpo | gigpo | hcapo | prime | istar | lhca | gigpo_lhca
-#   FUTURE  o_final | full_traj | return_r   (hcapo, lhca, gigpo_lhca; the paper's o_T is
+#   METHOD  grpo | gigpo | hcapo | prime | istar | lhca | gigpo_lhca | lhca_bidi
+#   FUTURE  o_final | full_traj | return_r   (hcapo, lhca, gigpo_lhca, lhca_bidi; the paper's o_T is
 #           o_final on ALFWorld/Sokoban and return_r on BabyAI, tau_{>t} is full_traj)
 #
 # Environment variables:
-#   ADAPTER    optional warm-start LHCA adapter dir (lhca, gigpo_lhca), from scripts/warmup.sh;
+#   ADAPTER    optional warm-start LHCA adapter dir (lhca, gigpo_lhca, lhca_bidi), from scripts/warmup.sh;
 #              unset, the adapter starts from the LoRA default init (identical to the base model)
 #   SEED       env seed (default 0)
 #   N_GPUS     GPUs on the node (default 8)
@@ -29,7 +29,7 @@ METHOD=${3:?METHOD}
 shift 3
 FUTURE=""
 case "$METHOD" in
-    hcapo|lhca|gigpo_lhca) FUTURE=${1:?FUTURE}; shift ;;
+    hcapo|lhca|gigpo_lhca|lhca_bidi) FUTURE=${1:?FUTURE}; shift ;;
 esac
 case "$FUTURE" in
     ""|o_final|full_traj|return_r) ;;
@@ -91,7 +91,7 @@ case "${ENV_NAME}_${MODEL}" in
 esac
 # At 1.5B/3B the LHCA methods (and Sokoban GRPO/GiGPO) keep the actor on GPU.
 case "${MODEL}_${METHOD}" in
-    1.5b_lhca|1.5b_gigpo_lhca|3b_lhca|3b_gigpo_lhca) OFFLOAD=False; PPO_MB=16 ;;
+    1.5b_lhca|1.5b_gigpo_lhca|1.5b_lhca_bidi|3b_lhca|3b_gigpo_lhca|3b_lhca_bidi) OFFLOAD=False; PPO_MB=16 ;;
 esac
 case "${ENV_NAME}_${MODEL}_${METHOD}" in
     sokoban_1.5b_grpo|sokoban_1.5b_gigpo) OFFLOAD=False; PPO_MB=16 ;;
@@ -125,7 +125,7 @@ fi
 TEMP=""
 case "$METHOD" in
     hcapo) TEMP=$(temp_for hcapo "$FUTURE") ;;
-    lhca|gigpo_lhca) TEMP=$(temp_for lhca "$FUTURE") ;;
+    lhca|gigpo_lhca|lhca_bidi) TEMP=$(temp_for lhca "$FUTURE") ;;
 esac
 
 # ---- method ----
@@ -153,6 +153,9 @@ case "$METHOD" in
         ;;
     lhca)
         METHOD_ARGS=(algorithm.adv_estimator=grpo "${LHCA_ARGS[@]}" $M.lhca_temp=$TEMP
+                     $M.lhca_adapter_path=${ADAPTER:-null}) ;;
+    lhca_bidi)
+        METHOD_ARGS=(algorithm.adv_estimator=grpo "${LHCA_ARGS[@]}" $M.lhca_bidi=True $M.lhca_temp=$TEMP
                      $M.lhca_adapter_path=${ADAPTER:-null}) ;;
     gigpo_lhca)
         METHOD_ARGS=(algorithm.adv_estimator=gigpo algorithm.gigpo.mode=mean_std_norm algorithm.gigpo.step_advantage_w=1.0
