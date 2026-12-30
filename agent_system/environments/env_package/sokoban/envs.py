@@ -76,7 +76,9 @@ class SokobanMultiProcessEnv(gym.Env):
         self.env_num = env_num
         self.num_processes = env_num * group_n
         self.mode = mode
-        np.random.seed(seed)
+        # Private stream (train and val envs live in one process), replayable by fast_forward.
+        self._rng = np.random.RandomState(seed)
+        self.num_resets = 0
 
         if env_kwargs is None:
             env_kwargs = {}
@@ -115,16 +117,24 @@ class SokobanMultiProcessEnv(gym.Env):
 
         return obs_list, reward_list, done_list, info_list
 
+    def _draw_seeds(self):
+        if self.is_train:
+            return self._rng.randint(0, 2**16 - 1, size=self.env_num)
+        return self._rng.randint(2**16, 2**32 - 1, size=self.env_num)
+
+    def fast_forward(self, n):
+        """Advance the puzzle stream as if reset() had been called n times (used when resuming)."""
+        for _ in range(n):
+            self._draw_seeds()
+        self.num_resets += n
+
     def reset(self):
         """
         Perform reset in parallel.
         :return: obs_list and info_list, the initial observations for each environment
         """
-        # randomly generate self.env_num seeds
-        if self.is_train:
-            seeds = np.random.randint(0, 2**16 - 1, size=self.env_num)
-        else:
-            seeds = np.random.randint(2**16, 2**32 - 1, size=self.env_num)
+        seeds = self._draw_seeds()
+        self.num_resets += 1
 
         # repeat the seeds for each group
         seeds = np.repeat(seeds, self.group_n)

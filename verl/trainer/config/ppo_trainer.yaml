@@ -40,6 +40,41 @@ actor_rollout_ref:
     use_liger: False
     use_fused_kernels: False
     trust_remote_code: False
+    # ---- Credit assignment: LHCA. A separate LoRA adapter, refreshed every step, scores each
+    #      action under hindsight conditioning -> per-step log h -> hindsight ratio rho.
+    #      At most one of {hcapo_enable, istar_enable, lhca_enable} may be True.
+    lhca_enable: False
+    lhca_remove_grpo_macro: False  # ablation: drop the GRPO advantage term, keep only the hindsight (micro) term
+    lhca_input_type: o_final    # return_r | o_final | full_traj
+    lhca_rho_source: loghpi     # loghpi: rho from h/pi | logh: rho from h
+    lhca_rho_shufflecredit: False  # permute rho across the scored steps of each trajectory
+    lhca_adapter_path: null     # optional warm-start adapter dir; if null, adapter default-inits
+    lhca_max_length: 4096
+    lhca_micro_batch_size: 8
+    lhca_lr: 2e-5               # online adapter refresh LR (adapter is always refreshed)
+    lhca_param_offload: False
+    lhca_max_anchor_chars: 2000
+    lhca_lora_rank: 32
+    lhca_lora_alpha: 64
+    lhca_target_modules: all-linear  # LoRA targets, must match the offline warmup (warmup/adapter/configs/train_0.yaml)
+    lhca_warmup_steps: 10       # refresh adapter but keep advantages = plain GRPO for these steps
+    lhca_weight: 1.0            # omega (micro-adv weight); 0 => macro-only
+    lhca_temp: 5.0              # sharpening T in pi_hind = exp((hind_lp/|a|)/T)
+    lhca_clip_min: 0.6
+    lhca_clip_max: 1.4
+    lhca_gamma: 0.95            # gamma^(T-t) in Q^H (needs traj_step_idx)
+    lhca_do_no_harm: True       # zero negative micro advantage for successful trajectories
+    lhca_disable_trajnorm: False  # ablation: rho without per-trajectory normalization
+    # ---- Credit assignment: iStar / PRIME. A separate full-parameter implicit PRM pi_phi,
+    #      initialized from the base policy, scores each action on the plain step
+    #      [prompt_t | response_t] and is refreshed every step (iStar: trajectory DPO on
+    #      within-group (success, failure) pairs; PRIME: per-step BCE). pi_theta_old =
+    #      old_log_probs from the batch. At most one master switch may be True.
+    istar_enable: False
+    istar_max_length: 4096
+    istar_micro_batch_size: 4
+    istar_lr: 1e-6              # online PRM refresh LR (adapter is always refreshed)
+    istar_param_offload: True
   actor:
     strategy: fsdp  # [fsdp, fsdp2], This is for backward-compatibility
     ppo_mini_batch_size: 256
@@ -255,9 +290,34 @@ algorithm:
   filter_groups: # DAPO from https://arxiv.org/abs/2503.14476
     enable: False
     max_num_gen_batches: 10
+  # ---- Credit assignment: HCAPO. Hindsight scoring pass with the policy itself, no adapter. ----
+  #      At most one of {hcapo_enable, istar_enable, lhca_enable} may be True (else plain GRPO).
+  hcapo_enable: False
+  hcapo_rho_source: logh        # logh (as-is) | loghpi (subtract old_log_probs)
+  hcapo_temp: 5.0               # sharpening T in pi_hind = exp((mean logp)/T)
+  hcapo_clip_min: 0.6
+  hcapo_clip_max: 1.4
+  hcapo_gamma: 0.95             # gamma^(T-t) discount in Q^H (needs traj_step_idx)
+  # Hindsight injection source (what fills the {s_final} slot of the hindsight prompt). Default
+  # (both False) = o_final: the terminal-step anchor_obs. Set exactly ONE of these to override:
+  hcapo_usefulltraj: False      # full_traj: inject the ordered realized future (every state from this step on)
+  hcapo_usereturnr: False       # return_r: inject a scalar outcome summary (success | reward | #turns) instead
+                                #   of an observation — for envs whose anchor_obs is a poor s_final (e.g. BabyAI,
+                                #   where the terminal obs is often an "action not recognized" string). Mutually
+                                #   exclusive with hcapo_usefulltraj.
+  hcapo_hindsight_max_prompt_length: null   # prompt cap for the hindsight forward (defaults to data.max_prompt_length)
+  hcapo_hindsight_micro_batch_size: null    # micro-batch for the hindsight forward (defaults to rollout config)
+  # ---- Credit-assignment: iStar. Implicit-PRM step reward + episode combine. ----
+  #      The master switch + PRM refresh knobs live under actor_rollout_ref.model.istar_*.
+  istar_weight: 1.0             # alpha, step-advantage weight
+  istar_beta: 0.05              # beta in r_t = beta*(log pi_phi - old_log_probs)
+  istar_warmup_steps: 10        # refresh the PRM but keep advantages = plain GRPO for these steps (PRIME: 0)
+  istar_prime: False            # PRIME (turn level) on the same implicit PRM: loss = class-balanced per-step BCE(sigmoid(q_t), episode
+                                #   success) on a length-normalized q_t, instead of trajectory DPO; advantage = GRPO(R(tau) + istar_weight*r_t)
 
 trainer:
   balance_batch: True
+  bypass_mode_skip_old_prob: False  # if True, use vLLM rollout log-probs as old_log_probs (skip FSDP recompute; requires rollout_log_probs present)
   total_epochs: 30
   total_training_steps: null
   project_name: verl_examples
@@ -274,6 +334,7 @@ trainer:
   resume_from_path: null
   val_before_train: True
   val_only: False
+  val_repeats: 1  # val_only: run _validate this many times in one process (each a fresh random eval set); metrics logged per repeat
   test_freq: -1
   critic_warmup: 0
   default_hdfs_dir: null

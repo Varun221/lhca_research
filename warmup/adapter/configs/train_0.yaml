@@ -1,0 +1,49 @@
+# Root base config for offline LHCA adapter training.
+# Sequence is causal: [ future_prompt | future | prompt_t | response_t ] (no custom mask).
+#
+# Shared hyperparameters. The run-specific values are passed as dotlist overrides (see
+# scripts/warmup.sh): model.model_path, data.train_files/val_files, data.input_type,
+# data.max_length, logging.output_dir / wandb_run_name.
+
+data:
+  # input_type picks what fills the sequence's `future` segment (shared builders, see
+  # warmup/inputs.py); a per-type future_prompt header leads.
+  # A compact return summary (return_r: success+reward+#turns) is ALWAYS appended and never
+  # truncated:
+  #   return_r  = return_r only
+  #   o_final   = final-state observation + return_r
+  #   full_traj = the actual subsequent turns + return_r
+  # Set per run.
+  max_length: 4096            # return_r/o_final fit in 4096; full_traj overrides to 8192
+  batch_size: 12              # per GPU
+  val_batch_size: 12
+  num_workers: 8
+  len15_cap: 0.3              # cap failed max-length ("stuck") trajectories to this fraction
+  traj_loss_reweight: 0.7     # per-traj loss weight = 1 / length^factor (shorter -> higher)
+  future_start: 0             # full_traj: steps to skip before appending future turns
+  max_anchor_chars: 2000      # per-observation / per-turn char cap on the future segment
+
+model:
+  # model_path set per model dir (HF base id).
+  lora_rank: 32
+  lora_alpha: 64              # alpha = 2 * rank
+  target_modules: all-linear  # must match actor_rollout_ref.model.lhca_target_modules (online adapter)
+
+training:
+  lr: 2e-4
+  min_lr: 5e-6
+  warmup_ratio: 0.05
+  weight_decay: 0.1
+  num_epochs: 2
+  grad_accum_steps: 1
+  max_grad_norm: 1.0
+
+logging:
+  log_every: 5
+  eval_every: 100
+  save_every: -1
+  disable_print_log: false
+  use_wandb: true
+  skip_initial_eval: true     # init block evals the FULL train set; skip -> eval_every gives the val curve
+  wandb_project: lhca_research
+  # output_dir / wandb_run_name set per leaf.

@@ -251,10 +251,74 @@ class SokobanEnvironmentManager(EnvironmentManagerBase):
         return postprocess_text_obs
 
 
+class BabyAIEnvironmentManager(EnvironmentManagerBase):
+    def __init__(self, envs, projection_f, config):
+        self.memory = SimpleMemory()
+        super().__init__(envs, projection_f, config)
+
+    def reset(self, kwargs) -> Dict[str, Any]:
+        obs, infos = self.envs.reset()
+        self.pre_text_obs = obs
+        observations = {
+            'text': self.build_text_obs(obs, init=True),
+            'image': None,
+            'anchor': list(obs),
+        }
+        self.memory.reset(batch_size=len(infos))
+        return observations, infos
+
+    def step(self, text_actions: List[str]):
+        actions, valids = self.projection_f(text_actions)
+        next_obs, rewards, dones, infos = self.envs.step(actions)
+
+        # store the raw assistant text (incl. Thought) so history carries the model's real turns
+        self.memory.store({'text_obs': self.pre_text_obs, 'action': text_actions})
+        self.pre_text_obs = next_obs
+
+        next_observations = {
+            'text': self.build_text_obs(next_obs),
+            'image': None,
+            'anchor': list(next_obs),
+        }
+        for i, info in enumerate(infos):
+            info['is_action_valid'] = to_numpy(valids[i])
+
+        rewards = to_numpy(rewards)
+        dones = to_numpy(dones)
+
+        return next_observations, rewards, dones, infos
+
+    def build_text_obs(self, text_obs: List[str], init: bool = False) -> List[str]:
+        postprocess_text_obs = []
+
+        if not init and self.config.env.history_length > 0:
+            memory_contexts, valid_lens = self.memory.fetch(
+                self.config.env.history_length,
+                obs_key="text_obs",
+                action_key="action")
+
+        for i in range(len(text_obs)):
+            if init or self.config.env.history_length <= 0:
+                obs = BABYAI_TEMPLATE_NO_HIS.format(
+                    current_observation=text_obs[i],
+                )
+            else:
+                obs = BABYAI_TEMPLATE.format(
+                    step_count=len(self.memory[i]),
+                    history_length=valid_lens[i],
+                    action_history=memory_contexts[i],
+                    current_step=len(self.memory[i]) + 1,
+                    current_observation=text_obs[i],
+                )
+            postprocess_text_obs.append(obs)
+
+        return postprocess_text_obs
+
+
 def make_envs(config):
     """
-    Create enviroments 
-    """ 
+    Create enviroments
+    """
     # check if config.env.rollout.n is an integer
     if not isinstance(config.env.rollout.n, int):
         raise ValueError("config.env.rollout.n should be an integer")
@@ -294,6 +358,27 @@ def make_envs(config):
         projection_f = partial(sokoban_projection)
         envs = SokobanEnvironmentManager(_envs, projection_f, config)
         val_envs = SokobanEnvironmentManager(_val_envs, projection_f, config)
+        return envs, val_envs
+    elif "babyai" in config.env.env_name.lower():
+        from agent_system.environments.env_package.babyai import build_babyai_envs, babyai_projection, load_split
+        # Task set comes from the babyai parquets (1800 train / 200 val); each row's
+        # data_idx drives the env (level = data_idx % 40 + 1, seed = data_idx // 40). The train
+        # env holds the FULL pool and hands out train_batch_size tasks per reset, shuffling +
+        # cycling across steps (one data-epoch = ceil(pool/train_batch_size) steps). Val holds
+        # the full pool but takes the first val_batch_size tasks, fixed (no shuffle/cycle).
+        train_all, _ = load_split('train')
+        val_all, _ = load_split('val')
+        assert config.data.train_batch_size <= len(train_all), \
+            f"train_batch_size={config.data.train_batch_size} exceeds train rows ({len(train_all)})"
+        assert config.data.val_batch_size <= len(val_all), \
+            f"val_batch_size={config.data.val_batch_size} exceeds val rows ({len(val_all)})"
+
+        _envs = build_babyai_envs(train_all, env_num=config.data.train_batch_size, group_n=group_n, max_episode_steps=config.env.max_steps, resources_per_worker=resources_per_worker, is_train=True, seed=config.env.seed)
+        _val_envs = build_babyai_envs(val_all, env_num=config.data.val_batch_size, group_n=1, max_episode_steps=config.env.max_steps, resources_per_worker=resources_per_worker, is_train=False, seed=config.env.seed)
+
+        projection_f = partial(babyai_projection)
+        envs = BabyAIEnvironmentManager(_envs, projection_f, config)
+        val_envs = BabyAIEnvironmentManager(_val_envs, projection_f, config)
         return envs, val_envs
     else:
         raise ValueError(f"Unsupported environment: {config.env.env_name}")

@@ -70,6 +70,11 @@ class AlfworldWorker:
         infos['observation_text'] = obs
         return obs, scores, dones, infos
     
+    def skip_games(self, n):
+        """Advance the game order as if reset() had been called n times."""
+        for _ in range(n):
+            next(self.env._gamefiles_iterator)
+
     def reset(self):
         """Reset the environment"""
         obs, infos = self.env.reset()
@@ -106,6 +111,7 @@ class AlfworldEnvs(gym.Env):
             self.workers.append(worker)
 
         self.prev_admissible_commands = [None for _ in range(self.num_processes)]
+        self.num_resets = 0
 
     def step(self, actions):
         assert len(actions) == self.num_processes, \
@@ -143,10 +149,16 @@ class AlfworldEnvs(gym.Env):
 
         return text_obs_list, image_obs_list, rewards_list, dones_list, info_list
 
+    def fast_forward(self, n):
+        """Advance every worker's game order as if reset() had been called n times (used when resuming)."""
+        ray.get([worker.skip_games.remote(n) for worker in self.workers])
+        self.num_resets += n
+
     def reset(self):
         """
         Send the reset command to all workers at once and collect initial obs/info from each environment.
         """
+        self.num_resets += 1
         text_obs_list = []
         image_obs_list = []
         info_list = []

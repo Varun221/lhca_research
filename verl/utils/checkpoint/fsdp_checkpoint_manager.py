@@ -73,7 +73,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             checkpoint_contents=checkpoint_contents,
         )
 
-    def load_checkpoint(self, local_path: str, hdfs_path: str = None, del_local_after_load=False):
+    def load_checkpoint(self, local_path: str, hdfs_path: str = None, del_local_after_load=False, skip_optim=False):
         """
         Load an FSDP checkpoint for this rank.
 
@@ -85,27 +85,37 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             local_path: Directory with per-rank checkpoint files.
             hdfs_path: Unused (for API compatibility).
             del_local_after_load: Remove local files after loading.
+            skip_optim: Skip the optimizer shard entirely (no download, no load). Used for
+                inference-only loads (e.g. val_only eval), where the optimizer state is not
+                needed and the optim shards are large.
         """
         if local_path is None:
             return
 
         # every rank download its own checkpoint
         remote_model_path = os.path.join(local_path, f"model_world_size_{self.world_size}_rank_{self.rank}.pt")
-        remote_optim_path = os.path.join(local_path, f"optim_world_size_{self.world_size}_rank_{self.rank}.pt")
         remote_extra_state_path = os.path.join(local_path, f"extra_state_world_size_{self.world_size}_rank_{self.rank}.pt")
-        print(f"[rank-{self.rank}]: Loading from {remote_model_path} and {remote_optim_path} and {remote_extra_state_path}")
         local_model_path = copy_to_local(remote_model_path)
-        local_optim_path = copy_to_local(remote_optim_path)
         local_extra_state_path = copy_to_local(remote_extra_state_path)
 
         model_state_dict = torch.load(local_model_path, weights_only=False)
-        optimizer_state_dict = torch.load(local_optim_path, weights_only=False)
         extra_state_dict = torch.load(local_extra_state_path, weights_only=False)
+
+        # Optimizer shard: skipped entirely for inference-only loads.
+        local_optim_path = None
+        optimizer_state_dict = None
+        if not skip_optim:
+            remote_optim_path = os.path.join(local_path, f"optim_world_size_{self.world_size}_rank_{self.rank}.pt")
+            local_optim_path = copy_to_local(remote_optim_path)
+            optimizer_state_dict = torch.load(local_optim_path, weights_only=False)
+        print(f"[rank-{self.rank}]: Loading from {remote_model_path} and "
+              f"{'<skipped optim>' if skip_optim else local_optim_path} and {remote_extra_state_path}")
 
         if del_local_after_load:
             try:
                 os.remove(local_model_path) if is_non_local(local_model_path) else None
-                os.remove(local_optim_path) if is_non_local(local_optim_path) else None
+                if local_optim_path is not None:
+                    os.remove(local_optim_path) if is_non_local(local_optim_path) else None
                 os.remove(local_extra_state_path) if is_non_local(local_extra_state_path) else None
             except Exception as e:
                 print(f"[rank-{self.rank}]: remove local resume ckpt file after loading failed, exception {e} will be ignored")
@@ -116,7 +126,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         optim_cfg = ShardedOptimStateDictConfig(offload_to_cpu=True if is_cuda_available else False)
         with get_fsdp_state_ctx(self.model, StateDictType.SHARDED_STATE_DICT, state_dict_cfg, optim_cfg):
             self.model.load_state_dict(model_state_dict)
-            if self.optimizer is not None:
+            if self.optimizer is not None and not skip_optim:
                 self.optimizer.load_state_dict(optimizer_state_dict)
         # recover random state
         if "rng" in extra_state_dict:

@@ -15,3 +15,4 @@
 
 from .alfworld import *
 from .sokoban import *
+from .babyai import *

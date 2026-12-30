@@ -20,6 +20,7 @@ from verl.utils.dataset.rl_dataset import collate_fn
 from verl.utils.model import compute_position_id_with_mask
 import verl.utils.torch_functional as verl_F
 from transformers import PreTrainedTokenizer
+import random
 import uuid
 from agent_system.multi_turn_rollout.utils import process_image, to_list_of_dict, torch_to_numpy, filter_group_data
 from agent_system.environments import EnvironmentManagerBase
@@ -311,18 +312,24 @@ class TrajectoryCollector:
         lenght_obs = len(obs['text']) if obs['text'] is not None else len(obs['image'])
         assert len(gen_batch.batch) == lenght_obs, f"gen_batch size {len(gen_batch.batch)} does not match obs size {lenght_obs}"
         
+        # Group and trajectory ids are seeded by (env seed, training step, train/val, dynamic-sampling try), so
+        # anything ordered by them (np.unique, grouping) is the same in two runs with the same seed.
+        rollout_key = [self.config.env.seed, gen_batch.meta_info.get("global_steps", 0),
+                       int(gen_batch.meta_info.get("validate", False)), gen_batch.meta_info.get("rollout_try", 0)]
+        id_rng = random.Random(str(rollout_key))
+        new_id = lambda: str(uuid.UUID(int=id_rng.getrandbits(128), version=4))
         if self.config.env.rollout.n > 0: # env grouping
             uid_batch = []
             for i in range(batch_size):
                 if i % self.config.env.rollout.n == 0:
-                    uid = str(uuid.uuid4())
+                    uid = new_id()
                 uid_batch.append(uid)
             uid_batch = np.array(uid_batch, dtype=object)
         else: # no env grouping, set all to the same uid
-            uid = str(uuid.uuid4())
+            uid = new_id()
             uid_batch = np.array([uid for _ in range(len(gen_batch.batch))], dtype=object)
         is_done = np.zeros(batch_size, dtype=bool)
-        traj_uid = np.array([str(uuid.uuid4()) for _ in range(batch_size)], dtype=object)
+        traj_uid = np.array([new_id() for _ in range(batch_size)], dtype=object)
         total_batch_list = [[] for _ in range(batch_size)]
         total_infos = [[] for _ in range(batch_size)]
         episode_lengths = np.zeros(batch_size, dtype=np.float32)
@@ -348,6 +355,9 @@ class TrajectoryCollector:
             )
 
             batch_input.meta_info = gen_batch.meta_info
+            # One sampling seed per (rollout key, turn, env index), so each sequence's sampling is independent
+            # of the rest of the batch.
+            batch_input.non_tensor_batch['sample_seed'] = np.random.default_rng(rollout_key + [_step]).integers(0, 2**31 - 1, size=len(batch_input))
 
             # pad to be divisible by dp_size
             batch_input_padded, pad_size = pad_dataproto_to_divisor(batch_input, actor_rollout_wg.world_size)
@@ -357,6 +367,9 @@ class TrajectoryCollector:
 
             batch.non_tensor_batch['uid'] = uid_batch
             batch.non_tensor_batch['traj_uid'] = traj_uid
+            # 0-based within-trajectory step index; rides the row dicts through
+            # gather/shuffle/shard like traj_uid. Consumed by functions that require turn based indexing.
+            batch.non_tensor_batch['traj_step_idx'] = np.full(batch_size, _step, dtype=np.int64)
 
             batch = batch.union(batch_output)
             
@@ -375,6 +388,10 @@ class TrajectoryCollector:
                 batch.non_tensor_batch['is_action_valid'] = np.array([info['is_action_valid'] for info in infos], dtype=bool)
             else:
                 batch.non_tensor_batch['is_action_valid'] = np.ones(batch_size, dtype=bool)
+
+            # per-trajectory task category (env-provided; used for per-category val metrics)
+            if 'category' in infos[0]:
+                batch.non_tensor_batch['traj_cat'] = np.array([info['category'] for info in infos], dtype=object)
 
             if 'tool_calling' in infos[0]:
                 tool_callings[active_masks] += np.array([info['tool_calling'] for info in infos], dtype=np.float32)[active_masks]
@@ -450,6 +467,7 @@ class TrajectoryCollector:
             if len(total_batch_list) > 0:
                 print(f"valid num={len(total_batch_list)} < target num={self.config.data.train_batch_size * self.config.env.rollout.n}. Keep generating... ({try_count}/{max_try_count})")
             try_count += 1
+            gen_batch.meta_info["rollout_try"] = try_count
 
             batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings = self.vanilla_multi_turn_loop(
                 gen_batch=gen_batch,

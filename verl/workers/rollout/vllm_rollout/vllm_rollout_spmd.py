@@ -198,7 +198,8 @@ class vLLMRollout(BaseRollout):
             disable_log_stats=config.disable_log_stats,
             max_num_batched_tokens=max_num_batched_tokens,
             enable_chunked_prefill=config.enable_chunked_prefill,
-            enable_prefix_caching=True,
+            # Prefix-cache hits change the numerics of shared prompt prefixes, so identical runs diverge.
+            enable_prefix_caching=False,
             trust_remote_code=trust_remote_code,
             seed=config.get("seed", 0),
             **compilation_config,
@@ -317,11 +318,19 @@ class vLLMRollout(BaseRollout):
                 lora_int_id=lora_int_ids[0]
                 lora_requests = [LoRARequest(lora_name=f"{lora_int_id}",lora_int_id=lora_int_id,lora_path="/simon-stub-path")] * batch_size
 
+        sample_seeds = non_tensor_batch.pop("sample_seed", None)
         # users can customize different sampling_params at different run
         with self.update_sampling_params(**kwargs):
+            sampling_params = self.sampling_params
+            if sample_seeds is not None:
+                sampling_params = []
+                for seed in sample_seeds:
+                    sp = self.sampling_params.clone()
+                    sp.seed = int(seed)
+                    sampling_params.append(sp)
             outputs = self.inference_engine.generate(
                 prompts=vllm_inputs,  # because we have already convert it to prompt token id
-                sampling_params=self.sampling_params,
+                sampling_params=sampling_params,
                 lora_request=lora_requests,
                 use_tqdm=False,
             )

@@ -287,14 +287,66 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             # If multi-turn, replace the mask with the relevant part of loss_mask
             response_length = grpo_calculation_mask.size(1)  # Get length from the initial response mask
             grpo_calculation_mask = data.batch["loss_mask"][:, -response_length:]  # This mask is the one intended for GRPO
-        # Call compute_grpo_outcome_advantage with parameters matching its definition
-        advantages, returns = core_algos.compute_grpo_outcome_advantage(
-            token_level_rewards=data.batch["token_level_rewards"],
-            response_mask=grpo_calculation_mask,
-            index=data.non_tensor_batch["uid"],
-            traj_index=data.non_tensor_batch['traj_uid'],
-            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
-        )
+
+        # HCAPO / LHCA / iStar: GRPO macro + the method's micro term (LHCA can drop the
+        # macro with lhca_remove_grpo_macro). Mutually exclusive.
+        if kwargs.get('hcapo_enable', False):
+            from verl.trainer.ppo import core_hcapo
+            assert "hcapo_q_hind" in data.batch, "hcapo_enable=True but hcapo_q_hind missing — run _compute_hcapo_q_hind before compute_advantage"
+            advantages, returns = core_hcapo.compute_hcapo_advantage(
+                token_level_rewards=data.batch["token_level_rewards"],
+                response_mask=grpo_calculation_mask,
+                index=data.non_tensor_batch["uid"],
+                traj_index=data.non_tensor_batch["traj_uid"],
+                q_hind=data.batch["hcapo_q_hind"],
+                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            )
+        elif kwargs.get('lhca_enable', False):
+            from verl.trainer.ppo import core_lhca
+            assert "lhca_q_hind" in data.batch, "lhca_enable=True but lhca_q_hind missing — run _compute_lhca_q_hind before compute_advantage"
+            advantages, returns = core_lhca.compute_lhca_advantage(
+                token_level_rewards=data.batch["token_level_rewards"],
+                response_mask=grpo_calculation_mask,
+                index=data.non_tensor_batch["uid"],
+                traj_index=data.non_tensor_batch["traj_uid"],
+                q_hind=data.batch["lhca_q_hind"],
+                omega=kwargs.get('lhca_weight', 1.0),
+                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                remove_grpo_macro=kwargs.get('lhca_remove_grpo_macro', False),
+                do_no_harm=kwargs.get('lhca_do_no_harm', True),
+            )
+        elif kwargs.get('istar_enable', False):
+            from verl.trainer.ppo import core_istar
+            assert "rm_scores" in data.batch, "istar_enable=True but rm_scores missing — run _compute_istar_step_rewards before compute_advantage"
+            if kwargs.get('istar_prime', False):
+                advantages, returns = core_istar.compute_prime_grpo_advantage(
+                    token_level_rewards=data.batch["token_level_rewards"],
+                    step_rewards=data.batch["rm_scores"],
+                    response_mask=grpo_calculation_mask,
+                    index=data.non_tensor_batch["uid"],
+                    traj_index=data.non_tensor_batch["traj_uid"],
+                    step_advantage_w=kwargs.get('istar_weight', 1.0),
+                    norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                )
+            else:
+                advantages, returns = core_istar.compute_istar_grpo_advantage(
+                    token_level_rewards=data.batch["token_level_rewards"],
+                    step_rewards=data.batch["rm_scores"],
+                    response_mask=grpo_calculation_mask,
+                    index=data.non_tensor_batch["uid"],
+                    traj_index=data.non_tensor_batch["traj_uid"],
+                    step_advantage_w=kwargs.get('istar_weight', 1.0),
+                    norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                )
+        else:
+            # Standard GRPO baseline.
+            advantages, returns = core_algos.compute_grpo_outcome_advantage(
+                token_level_rewards=data.batch["token_level_rewards"],
+                response_mask=grpo_calculation_mask,
+                index=data.non_tensor_batch["uid"],
+                traj_index=data.non_tensor_batch['traj_uid'],
+                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
     elif adv_estimator == AdvantageEstimator.GRPO_PASSK:
@@ -355,6 +407,23 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             enable_similarity=gigpo_enable_similarity,
             similarity_thresh=gigpo_similarity_thresh,
             )
+        # GiGPO + LHCA: add the LHCA micro term; 
+        # GiGPO's episode term plays the macro role.
+        if kwargs.get('lhca_enable', False):
+            from verl.trainer.ppo import core_lhca
+            micro, _ = core_lhca.compute_lhca_advantage(
+                token_level_rewards=data.batch['token_level_rewards'],
+                response_mask=data.batch['response_mask'],
+                index=data.non_tensor_batch['uid'],
+                traj_index=data.non_tensor_batch['traj_uid'],
+                q_hind=data.batch['lhca_q_hind'],
+                omega=kwargs.get('lhca_weight', 1.0),
+                norm_adv_by_std_in_grpo=(gigpo_mode == "mean_std_norm"),
+                do_no_harm=kwargs.get('lhca_do_no_harm', True),
+                remove_grpo_macro=True,
+            )
+            advantages = advantages + micro
+            returns = advantages
         data.batch['advantages'] = advantages
         data.batch['returns'] = returns
     else:
@@ -691,6 +760,7 @@ class RayPPOTrainer:
         data_source_lst = []
         tool_calling_list = []
         traj_uid_list = []
+        traj_cat_list = []
         success_rate_dict = {}
 
         # Lists to collect samples for the table
@@ -735,6 +805,7 @@ class RayPPOTrainer:
                 "recompute_log_prob": False,
                 "do_sample": self.config.actor_rollout_ref.rollout.val_kwargs.do_sample,
                 "validate": True,
+                "global_steps": self.global_steps,
             }
             print(f"test_gen_batch meta info: {test_gen_batch.meta_info}")
 
@@ -772,6 +843,8 @@ class RayPPOTrainer:
             data_source_lst.append(test_batch.non_tensor_batch.get('data_source', ['unknown'] * reward_tensor.shape[0]))
             tool_calling_list.append(test_output_gen_batch.non_tensor_batch['tool_callings'])
             traj_uid_list.append(test_output_gen_batch.non_tensor_batch['traj_uid'])
+            if 'traj_cat' in test_output_gen_batch.non_tensor_batch:
+                traj_cat_list.append(test_output_gen_batch.non_tensor_batch['traj_cat'])
             # success rate
             for k in test_batch.non_tensor_batch.keys():
                 if 'success_rate' in k:
@@ -822,6 +895,21 @@ class RayPPOTrainer:
 
         for k, v in success_rate.items():
             metric_dict[f'val/{k}'] = v
+
+        # Per-category val metrics (env-provided traj_cat, e.g. BabyAI task category). The batch
+        # is step-expanded, so dedup to one row per trajectory (via traj_uid) before aggregating.
+        if traj_cat_list:
+            traj_cats = np.concatenate(traj_cat_list, axis=0)
+            _, uniq_idx = np.unique(traj_uids, return_index=True)
+            all_rewards = [reward_tensor[i].item() for i in uniq_idx]
+            metric_dict['val/reward/all'] = float(np.mean(all_rewards))
+            metric_dict['val/success_rate/all'] = float(np.mean([r > 0 for r in all_rewards]))
+            cat_reward = defaultdict(list)
+            for i in uniq_idx:
+                cat_reward[str(traj_cats[i])].append(reward_tensor[i].item())
+            for cat, rewards in cat_reward.items():
+                metric_dict[f'val/success_rate/{cat}'] = float(np.mean([r > 0 for r in rewards]))
+                metric_dict[f'val/reward/{cat}'] = float(np.mean(rewards))
 
         return metric_dict
 
@@ -935,6 +1023,10 @@ class RayPPOTrainer:
         dataloader_state_dict = self.train_dataloader.state_dict()
         torch.save(dataloader_state_dict, dataloader_local_path)
 
+        # Env task streams: how many resets the train / val envs have done, so a resumed run draws the same tasks.
+        env_state = {"train_resets": self.envs.envs.num_resets, "val_resets": self.val_envs.envs.num_resets if self.val_envs is not None else 0}
+        torch.save(env_state, os.path.join(local_global_step_folder, "env_state.pt"))
+
         # latest checkpointed iteration tracker (for atomic usage)
         local_latest_checkpointed_iteration = os.path.join(self.config.trainer.default_local_dir, "latest_checkpointed_iteration.txt")
         with open(local_latest_checkpointed_iteration, "w") as f:
@@ -976,11 +1068,16 @@ class RayPPOTrainer:
 
         actor_path = os.path.join(global_step_folder, "actor")
         critic_path = os.path.join(global_step_folder, "critic")
-        # load actor
-        self.actor_rollout_wg.load_checkpoint(actor_path, del_local_after_load=self.config.trainer.del_local_ckpt_after_load)
+        # load actor. For val_only (inference-only) loads, skip the optimizer shards entirely
+        # (not needed for eval, and they are large).
+        self.actor_rollout_wg.load_checkpoint(actor_path, del_local_after_load=self.config.trainer.del_local_ckpt_after_load, skip_optim=self.config.trainer.get("val_only", False))
         # load critic
         if self.use_critic:
             self.critic_wg.load_checkpoint(critic_path, del_local_after_load=self.config.trainer.del_local_ckpt_after_load)
+
+        # A standalone eval depends only on the weights: the data and env task streams start fresh.
+        if self.config.trainer.get("val_only", False):
+            return
 
         # load dataloader,
         # TODO: from remote not implemented yet
@@ -990,6 +1087,16 @@ class RayPPOTrainer:
             self.train_dataloader.load_state_dict(dataloader_state_dict)
         else:
             print(f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch")
+
+        env_state_path = os.path.join(global_step_folder, "env_state.pt")
+        if os.path.exists(env_state_path):
+            env_state = torch.load(env_state_path, weights_only=False)
+            self.envs.envs.fast_forward(env_state["train_resets"])
+            if self.val_envs is not None:
+                self.val_envs.envs.fast_forward(env_state["val_resets"])
+            print(f"Env task streams fast-forwarded: train {env_state['train_resets']}, val {env_state['val_resets']} resets")
+        else:
+            print(f"Warning: no env state at {env_state_path}; env tasks restart from the beginning of their streams")
 
     def _balance_batch(self, batch: DataProto, metrics, logging_prefix="global_seqlen"):
         """Reorder the data on single controller such that each dp rank gets similar total tokens"""
@@ -1003,6 +1110,203 @@ class RayPPOTrainer:
         batch.reorder(global_idx)
         global_balance_stats = log_seqlen_unbalance(seqlen_list=global_seqlen_lst, partitions=global_partition_lst, prefix=logging_prefix)
         metrics.update(global_balance_stats)
+
+    def _compute_hcapo_q_hind(self, batch: DataProto, metrics: dict):
+        """HCAPO hindsight scoring pass (arXiv 2603.08754 §4.2). Builds a hindsight
+        batch (prompt + injected s_final | response), scores the SAME action tokens
+        with the actor via compute_log_prob, derives q_hind per row, and stores
+        batch.batch['hcapo_q_hind'] (bs,) consumed by compute_advantage's GRPO branch."""
+        from verl.workers import hcapo_online
+        from verl.trainer.ppo import core_hcapo
+        from verl.trainer.ppo.hindsight_diagnostics import hindsight_diagnostics
+
+        alg = self.config.algorithm
+        _get = lambda name, default: alg.get("hcapo_" + name, default)
+
+        rollout_temp = self.config.actor_rollout_ref.rollout.temperature
+        if abs(rollout_temp - 1.0) > 1e-6:
+            print(f"[HCAPO] WARNING: rollout temperature={rollout_temp} != 1.0; the "
+                  f"compute_log_prob forward divides logits by it, so pi_hind is scaled by "
+                  f"that too (on top of hcapo_temp). Consider rollout temperature=1.0.")
+
+        # Hindsight pass gets its own (larger) prompt cap so full_traj text isn't
+        # left-truncated; defaults to the training max_prompt_length when unset.
+        hind_max_prompt = _get("hindsight_max_prompt_length", None) \
+            or self.config.data.max_prompt_length
+        hindsight_batch, scored = hcapo_online.build_hindsight_batch(
+            batch,
+            tokenizer=self.tokenizer,
+            max_prompt_length=hind_max_prompt,
+            max_response_length=self.config.data.max_response_length,
+            truncation="left",
+            usefulltraj=_get("usefulltraj", False),
+            usereturnr=_get("usereturnr", False),
+        )
+        # Score the hindsight forward with the training actor (plain causal, no LoRA).
+        hindsight_batch.meta_info["temperature"] = rollout_temp
+        hindsight_batch.meta_info["is_lora"] = False
+        _hind_mbs = _get("hindsight_micro_batch_size", None)
+        if _hind_mbs is not None:
+            hindsight_batch.meta_info["micro_batch_size"] = _hind_mbs
+        lp_out = self.actor_rollout_wg.compute_log_prob(hindsight_batch)
+        hindsight_log_probs = lp_out.batch["old_log_probs"]  # (bs, R)
+
+        pi_hind = hcapo_online.reduce_pi_hind(
+            hindsight_log_probs, batch.batch["response_mask"], scored, temp=_get("temp", 5.0),
+            rho_source=_get("rho_source", "logh"), old_log_probs=batch.batch["old_log_probs"],
+        )
+        rho, rho_raw = core_hcapo.compute_hindsight_ratios(
+            pi_hind, batch.non_tensor_batch["traj_uid"],
+            clip_min=_get("clip_min", 0.6), clip_max=_get("clip_max", 1.4),
+        )
+        q_hind = core_hcapo.compute_hindsight_q(
+            rho, batch.batch["token_level_rewards"],
+            batch.non_tensor_batch["traj_uid"], batch.non_tensor_batch["traj_step_idx"],
+            gamma=_get("gamma", 0.95),
+        )
+        batch.batch["hcapo_q_hind"] = q_hind
+        metrics.update(hindsight_diagnostics(
+            pi_hind=pi_hind, rho=rho, rho_raw=rho_raw, q_hind=q_hind, batch=batch,
+            clip_min=_get("clip_min", 0.6), clip_max=_get("clip_max", 1.4),
+        ))
+
+    def _compute_lhca_q_hind(self, batch: DataProto, metrics: dict):
+        """LHCA producer + consumer. Score each action with the refreshed credit adapter
+        (per-step scalar lhca_log_probs = log h), build pi_hind from it via lhca_rho_source,
+        then run the core_lhca ratio/Q chain to store batch['lhca_q_hind'] (consumed by
+        compute_advantage's GRPO branch). Shares the ratio/Q math shape with HCAPO but
+        through its own core_lhca module and its own lhca_* knob namespace.
+        """
+        from verl.trainer.ppo import core_lhca
+        from verl.trainer.ppo.hindsight_diagnostics import hindsight_diagnostics
+        mcfg = self.config.actor_rollout_ref.model
+        _get = lambda name, default: mcfg.get("lhca_" + name, default)
+
+        # --- PRODUCER: pack trajectories onto DP ranks, score + refresh adapter, scatter back.
+        from warmup.inputs import pack_trajectories_for_dp
+        num_ranks = self.config.trainer.n_gpus_per_node * self.config.trainer.nnodes
+        sort_idx, num_traj_complete = pack_trajectories_for_dp(
+            batch.non_tensor_batch['traj_uid'], num_ranks
+        )
+        batch_sorted = batch[sort_idx]
+        batch_sorted.batch["_lhca_global_row_idx"] = torch.arange(len(batch_sorted), dtype=torch.long)
+        lhca_output = self.actor_rollout_wg.compute_lhca_log_probs(batch_sorted)
+
+        # Scatter per-step log h back to the original batch order (0 = unscored sentinel).
+        lhca_log_probs_full = torch.zeros(len(batch), dtype=torch.float32)
+        sorted_indices = lhca_output.batch["lhca_global_batch_indices"].long()
+        original_indices = torch.from_numpy(sort_idx)[sorted_indices]
+        lhca_log_probs_full[original_indices] = lhca_output.batch["lhca_log_probs"]
+        batch.batch["lhca_log_probs"] = lhca_log_probs_full
+
+        num_traj_total = len(set(batch.non_tensor_batch['traj_uid']))
+        metrics["lhca/loss"] = lhca_output.meta_info["lhca_loss"]
+        metrics["lhca/train_loss"] = lhca_output.meta_info["lhca_train_loss"]
+        metrics["lhca/infer_loss"] = lhca_output.meta_info["lhca_infer_loss"]
+        metrics["lhca/infer_loss_var"] = lhca_output.meta_info["lhca_infer_loss_var"]
+        metrics["lhca/loss_gap"] = lhca_output.meta_info["lhca_loss_gap"]
+        metrics["lhca/logh_shift"] = lhca_output.meta_info["lhca_logh_shift"]
+        metrics["lhca/num_samples"] = lhca_output.meta_info["lhca_num_samples"]
+        metrics["lhca/num_padded"] = lhca_output.meta_info["lhca_num_padded"]
+        metrics["lhca/traj_complete_ratio"] = num_traj_complete / max(num_traj_total, 1)
+        scored_lp = lhca_log_probs_full[lhca_log_probs_full != 0]
+        metrics["lhca/mean_log_prob"] = scored_lp.mean().item() if scored_lp.numel() else 0.0
+
+        # --- CONSUMER: pi_hind from scalar log h, via lhca_rho_source.
+        temp = float(mcfg.get("lhca_temp", 5.0))
+        lhca_lp = batch.batch["lhca_log_probs"]
+        resp_len = batch.batch["response_mask"].sum(dim=-1).clamp(min=1).to(lhca_lp.dtype)
+        hind_lp = lhca_lp
+        if mcfg.get('lhca_rho_source', 'loghpi') == 'loghpi':
+            causal_lpsum = (batch.batch["old_log_probs"] * batch.batch["response_mask"]).sum(dim=-1)
+            hind_lp = (lhca_lp - causal_lpsum.to(lhca_lp.dtype)).clamp(-30.0, 30.0)
+        # lhca_log_probs==0 is the unscored/invalid sentinel -> pi_hind=0. Test on lhca_lp
+        # (not hind_lp): after the loghpi subtraction a scored row can land exactly on 0.
+        pi_hind = torch.where(
+            lhca_lp != 0,
+            torch.exp((hind_lp / resp_len) / temp),
+            torch.zeros_like(lhca_lp),
+        )
+        scored = (lhca_lp != 0).cpu().numpy()
+        rho, rho_raw = core_lhca.compute_hindsight_ratios(
+            pi_hind, batch.non_tensor_batch["traj_uid"],
+            clip_min=_get("clip_min", 0.6), clip_max=_get("clip_max", 1.4),
+            disable_trajnorm=_get("disable_trajnorm", False),
+        )
+        if _get("rho_shufflecredit", False):
+            print("WARNING: lhca_rho_shufflecredit=True: rho is randomly permuted across the scored steps of each trajectory")
+            traj_uid = batch.non_tensor_batch["traj_uid"]
+            for uid in np.unique(traj_uid):
+                idx = torch.as_tensor(np.where((traj_uid == uid) & scored)[0], device=rho.device)
+                rho[idx] = rho[idx[torch.randperm(len(idx), device=rho.device)]]
+        q_hind = core_lhca.compute_hindsight_q(
+            rho, batch.batch["token_level_rewards"],
+            batch.non_tensor_batch["traj_uid"], batch.non_tensor_batch["traj_step_idx"],
+            gamma=_get("gamma", 0.95),
+        )
+        batch.batch["lhca_q_hind"] = q_hind
+        metrics.update(hindsight_diagnostics(
+            pi_hind=pi_hind, rho=rho, rho_raw=rho_raw, q_hind=q_hind, batch=batch,
+            clip_min=_get("clip_min", 0.6), clip_max=_get("clip_max", 1.4),
+        ))
+
+    def _compute_istar_step_rewards(self, batch: DataProto, metrics: dict):
+        """iStar producer: refresh the implicit PRM (multi-turn DPO on within-group pos/neg
+        pairs) and score the per-step implicit reward q_t = beta*(log pi_phi - old_log_probs),
+        storing batch.batch['rm_scores'] (bs, R) consumed by core_istar.compute_istar_grpo_advantage.
+
+        Packs by traj_uid (keeps a trajectory's steps together, balances the forward) — DPO
+        pairing does NOT depend on this layout: the worker all-gathers the tiny per-trajectory
+        reward scalars, so pairs form over the full global set regardless of which rank holds a
+        trajectory. The worker refreshes + scores in one pass; a step with no mixed group
+        anywhere in the batch simply does not refresh.
+        """
+        from warmup.inputs import pack_trajectories_for_dp
+
+        alg = self.config.algorithm
+        num_ranks = self.config.trainer.n_gpus_per_node * self.config.trainer.nnodes
+        # Pack by traj_uid (small units pack cleanly); pairing is handled globally in the worker.
+        sort_idx, num_traj_complete = pack_trajectories_for_dp(
+            batch.non_tensor_batch['traj_uid'], num_ranks
+        )
+        batch_sorted = batch[sort_idx]
+        batch_sorted.batch["_istar_global_row_idx"] = torch.arange(len(batch_sorted), dtype=torch.long)
+        batch_sorted.meta_info["istar_beta"] = alg.get("istar_beta", 0.05)
+        batch_sorted.meta_info["istar_prime"] = alg.get("istar_prime", False)
+
+        istar_output = self.actor_rollout_wg.update_and_score_istar(batch_sorted)
+
+        # Scatter per-step rm_scores back to the original batch order.
+        R = batch.batch["responses"].size(1)
+        rm_scores_full = torch.zeros(len(batch), R, dtype=torch.float32)
+        sorted_indices = istar_output.batch["istar_global_batch_indices"].long()
+        original_indices = torch.from_numpy(sort_idx)[sorted_indices]
+        rm_scores_full[original_indices] = istar_output.batch["rm_scores"].float()
+
+        # Batch norm of the step rewards: scale by the max abs reverse-cumsum over the batch.
+        reverse_cumsum = torch.cumsum(rm_scores_full.flip(dims=[1]), dim=-1).flip(dims=[1])
+        rm_scores_full = rm_scores_full / (reverse_cumsum.abs().max() + 1e-6)
+        batch.batch["rm_scores"] = rm_scores_full
+
+        num_traj_total = len(set(batch.non_tensor_batch['traj_uid']))
+        num_pairs = istar_output.meta_info["istar_num_pairs"]
+        prime = alg.get("istar_prime", False)
+        if prime:
+            metrics["istar/ce_loss"] = istar_output.meta_info["istar_ce_loss"]
+            metrics["istar/ce_bal_acc"] = istar_output.meta_info["istar_ce_bal_acc"]
+        else:
+            metrics["istar/dpo_loss"] = istar_output.meta_info["istar_dpo_loss"]
+            metrics["istar/num_pairs"] = num_pairs
+        metrics["istar/num_samples"] = istar_output.meta_info["istar_num_samples"]
+        metrics["istar/did_refresh"] = float(istar_output.meta_info["istar_did_refresh"])
+        metrics["istar/mean_q"] = istar_output.meta_info["istar_mean_q"]
+        metrics["istar/traj_complete_ratio"] = num_traj_complete / max(num_traj_total, 1)
+        if not prime and num_pairs == 0:
+            # No group in this batch had both a success and a failure -> no DPO signal, so the
+            # implicit PRM is not refreshed this step. Scoring still runs: rm_scores from the
+            # current (un-refreshed) PRM still feed the step advantage in core_istar.
+            print(f"[iStar] WARNING step {self.global_steps}: no valid (success, failure) "
+                  f"trajectory pairs in the batch — PRM not refreshed this step.", flush=True)
 
     def fit(self):
         """
@@ -1024,17 +1328,39 @@ class RayPPOTrainer:
 
         self.global_steps = 0
 
+        # Mutual exclusivity of the credit-assignment modes: at most one of
+        # {hcapo_enable, istar_enable, lhca_enable} may be True (else plain GRPO).
+        _credit_modes = [
+            self.config.algorithm.get('hcapo_enable', False),
+            self.config.actor_rollout_ref.model.get('istar_enable', False),
+            self.config.actor_rollout_ref.model.get('lhca_enable', False),
+        ]
+        assert sum(bool(m) for m in _credit_modes) <= 1, (
+            f"At most one of {{hcapo_enable, istar_enable, lhca_enable}} may be True, "
+            f"got {_credit_modes}"
+        )
+
         # load checkpoint before doing anything
         self._load_checkpoint()
 
-        # perform validation before training
+        # perform validation before training (not when resuming: that step was validated before the checkpoint)
         # currently, we only support validation using the reward_function.
-        if self.val_reward_fn is not None and self.config.trainer.get("val_before_train", True):
-            val_metrics = self._validate()
-            assert val_metrics, f"{val_metrics=}"
-            pprint(f"Initial validation metrics: {val_metrics}")
-            logger.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
+        val_only = self.config.trainer.get("val_only", False)
+        if self.val_reward_fn is not None and self.config.trainer.get("val_before_train", True) and (val_only or self.global_steps == 0):
+            # val_only can repeat validation N times in ONE process (val_repeats). With a
+            # non-fixed eval set each repeat draws a fresh random goal set (the env RNG
+            # advances per reset), so this evaluates up to N x val_batch_size distinct goals
+            # from a single checkpoint load. Default 1 => unchanged behavior.
+            val_repeats = self.config.trainer.get("val_repeats", 1) if val_only else 1
+            for _r in range(val_repeats):
+                val_metrics = self._validate()
+                assert val_metrics, f"{val_metrics=}"
+                if val_repeats > 1:
+                    pprint(f"Validation metrics (repeat {_r + 1}/{val_repeats}): {val_metrics}")
+                else:
+                    pprint(f"Initial validation metrics: {val_metrics}")
+                logger.log(data=val_metrics, step=_r)
+            if val_only:
                 return
 
         # add tqdm
@@ -1079,6 +1405,7 @@ class RayPPOTrainer:
                         #     self.async_rollout_manager.sleep()
 
                         ################ agent-environment loop ###############
+                        gen_batch.meta_info["global_steps"] = self.global_steps
                         gen_batch_output = self.traj_collector.multi_turn_loop(
                                                                 gen_batch=gen_batch,
                                                                 actor_rollout_wg=self.actor_rollout_wg,
@@ -1138,41 +1465,48 @@ class RayPPOTrainer:
                         else:
                             reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
 
-                    # recompute old_log_probs
+                    # recompute old_log_probs (or bypass: use rollout log-probs as the behavior policy)
                     with _timer("old_log_prob", timing_raw):
-                        old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
-                        entropys = old_log_prob.batch["entropys"]
-                        response_masks = batch.batch["response_mask"]
-                        loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
-                        entropy_loss = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
-                        old_log_prob_metrics = {"actor/entropy_loss": entropy_loss.detach().item()}
-                        metrics.update(old_log_prob_metrics)
-                        old_log_prob.batch.pop("entropys")
-                        batch = batch.union(old_log_prob)
+                        if self.config.trainer.get("bypass_mode_skip_old_prob", False):
+                            # Treat the vLLM rollout log-probs as old_log_probs (the true behavior
+                            # policy that generated the actions), avoiding the FSDP-recompute
+                            # train/infer engine mismatch. temperature is carried for the ratio.
+                            batch.batch["old_log_probs"] = batch.batch["rollout_log_probs"]
+                            batch.meta_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
+                        else:
+                            old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
+                            entropys = old_log_prob.batch["entropys"]
+                            response_masks = batch.batch["response_mask"]
+                            loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
+                            entropy_loss = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
+                            old_log_prob_metrics = {"actor/entropy_loss": entropy_loss.detach().item()}
+                            metrics.update(old_log_prob_metrics)
+                            old_log_prob.batch.pop("entropys")
+                            batch = batch.union(old_log_prob)
 
-                        if "rollout_log_probs" in batch.batch.keys():
-                            # TODO: we may want to add diff of probs too.
-                            rollout_old_log_probs = batch.batch["rollout_log_probs"]
-                            actor_old_log_probs = batch.batch["old_log_probs"]
-                            attention_mask = batch.batch["attention_mask"]
-                            responses = batch.batch["responses"]
-                            response_length = responses.size(1)
-                            response_mask = attention_mask[:, -response_length:]
+                            if "rollout_log_probs" in batch.batch.keys():
+                                # TODO: we may want to add diff of probs too.
+                                rollout_old_log_probs = batch.batch["rollout_log_probs"]
+                                actor_old_log_probs = batch.batch["old_log_probs"]
+                                attention_mask = batch.batch["attention_mask"]
+                                responses = batch.batch["responses"]
+                                response_length = responses.size(1)
+                                response_mask = attention_mask[:, -response_length:]
 
-                            rollout_probs = torch.exp(rollout_old_log_probs)
-                            actor_probs = torch.exp(actor_old_log_probs)
-                            rollout_probs_diff = torch.abs(rollout_probs - actor_probs)
-                            rollout_probs_diff = torch.masked_select(rollout_probs_diff, response_mask.bool())
-                            rollout_probs_diff_max = torch.max(rollout_probs_diff)
-                            rollout_probs_diff_mean = torch.mean(rollout_probs_diff)
-                            rollout_probs_diff_std = torch.std(rollout_probs_diff)
-                            metrics.update(
-                                {
-                                    "training/rollout_probs_diff_max": rollout_probs_diff_max.detach().item(),
-                                    "training/rollout_probs_diff_mean": rollout_probs_diff_mean.detach().item(),
-                                    "training/rollout_probs_diff_std": rollout_probs_diff_std.detach().item(),
-                                }
-                            )
+                                rollout_probs = torch.exp(rollout_old_log_probs)
+                                actor_probs = torch.exp(actor_old_log_probs)
+                                rollout_probs_diff = torch.abs(rollout_probs - actor_probs)
+                                rollout_probs_diff = torch.masked_select(rollout_probs_diff, response_mask.bool())
+                                rollout_probs_diff_max = torch.max(rollout_probs_diff)
+                                rollout_probs_diff_mean = torch.mean(rollout_probs_diff)
+                                rollout_probs_diff_std = torch.std(rollout_probs_diff)
+                                metrics.update(
+                                    {
+                                        "training/rollout_probs_diff_max": rollout_probs_diff_max.detach().item(),
+                                        "training/rollout_probs_diff_mean": rollout_probs_diff_mean.detach().item(),
+                                        "training/rollout_probs_diff_std": rollout_probs_diff_std.detach().item(),
+                                    }
+                                )
 
                     if self.use_reference_policy:
                         # compute reference log_prob
@@ -1214,9 +1548,56 @@ class RayPPOTrainer:
                         else:
                             batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
 
+                        # HCAPO: hindsight scoring pass (arXiv 2603.08754). Produces
+                        # hcapo_q_hind per row, consumed by the GRPO branch of compute_advantage.
+                        if self.config.algorithm.get("hcapo_enable", False):
+                            with _timer("hcapo", timing_raw):
+                                self._compute_hcapo_q_hind(batch, metrics)
+
+                        # LHCA: refreshed credit adapter scores each action -> lhca_log_probs,
+                        # then the core_lhca chain produces lhca_q_hind. Adapter is always
+                        # refreshed; during the warmup window the consumer is skipped so the
+                        # policy trains on plain GRPO until the adapter settles.
+                        _mcfg = self.config.actor_rollout_ref.model
+                        _lhca_enable = _mcfg.get("lhca_enable", False)
+                        _lhca_warming = _lhca_enable and \
+                            self.global_steps < _mcfg.get("lhca_warmup_steps", 10)
+                        if _lhca_enable:
+                            with _timer("lhca", timing_raw):
+                                self._compute_lhca_q_hind(batch, metrics)
+
+                        # iStar: refresh the implicit PRM (multi-turn DPO on within-group
+                        # pairs) and score the per-step implicit reward -> rm_scores, consumed
+                        # by core_istar. Adapter always refreshed; during warmup the consumer
+                        # is skipped so the policy trains on plain GRPO until the PRM settles.
+                        _istar_enable = _mcfg.get("istar_enable", False)
+                        _istar_warming = _istar_enable and \
+                            self.global_steps < self.config.algorithm.get("istar_warmup_steps", 10)
+                        if _istar_enable:
+                            with _timer("istar", timing_raw):
+                                self._compute_istar_step_rewards(batch, metrics)
+
                         # compute advantages, executed on the driver process
 
                         norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)  # GRPO adv normalization factor
+
+                        # Route to the mode's consumer branch. During LHCA warmup, disable the
+                        # branch so compute_advantage falls through to plain GRPO.
+                        hcapo_kwargs = {
+                            'hcapo_enable': self.config.algorithm.get("hcapo_enable", False),
+                        }
+                        lhca_kwargs = {
+                            'lhca_enable': _lhca_enable and not _lhca_warming,
+                            'lhca_weight': _mcfg.get("lhca_weight", 1.0),
+                            'lhca_remove_grpo_macro': _mcfg.get("lhca_remove_grpo_macro", False),
+                            'lhca_do_no_harm': _mcfg.get("lhca_do_no_harm", True),
+                        }
+                        istar_kwargs = {
+                            'istar_enable': _istar_enable and not _istar_warming,
+                            'istar_weight': self.config.algorithm.get("istar_weight", 1.0),
+                            'istar_prime': self.config.algorithm.get("istar_prime", False),
+                        }
+
 
                         batch = compute_advantage(
                             batch,
@@ -1233,6 +1614,9 @@ class RayPPOTrainer:
                             gigpo_mode=self.config.algorithm.gigpo.mode,
                             gigpo_enable_similarity= self.config.algorithm.gigpo.enable_similarity,
                             gigpo_similarity_thresh=self.config.algorithm.gigpo.similarity_thresh,
+                            **hcapo_kwargs,
+                            **lhca_kwargs,
+                            **istar_kwargs,
                         )
 
                     # update critic

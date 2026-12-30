@@ -132,3 +132,11 @@ data/
 .tmp
 *ports
 
+
+# training, warmup and eval outputs
+runs/
+benchmark/logs/
+benchmark/results.jsonl
+# BabyAI task pool (train/val splits)
+!agent_system/environments/env_package/babyai/data/
+!agent_system/environments/env_package/babyai/data/*.parquet
